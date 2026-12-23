@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_revision:
+        description: AOSStudio build revision for this AOSP tag
+        required: true
+        type: string
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Select the complete set of Nightly components
+        id: assets
+        run: |
+          {
+            echo "version=$(cat locks/version)"
+            echo 'files<<EOF'
+            bash scripts/assets.sh
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: ./build-common/actions/publish-versioned
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          version: ${{ steps.assets.outputs.version }}
+          build_revision: ${{ inputs.build_revision }}
+          assets: ${{ steps.assets.outputs.files }}
