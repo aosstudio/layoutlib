@@ -49,4 +49,8 @@ When updating the AOSP revision, regenerate the reference with the full manifest
 
 ## Publishing
 
-Set `locks/version` to the AOSP tag without the `android-` prefix. The manual Build workflow uploads the common archive, four Linux archives, the Windows ARM64 archive and one archive containing both macOS architectures. Run `bash scripts/verify.sh out/dist` on Linux with all seven archives to repeat the package checks. A successful Build on `main` updates Nightly. Run Release on `main` with the build revision to copy that complete set to a versioned release. Studio pins the tag and archive digests after publication.
+Set `locks/version` to the AOSP tag without the `android-` prefix. In Build, select `all` or any combination of `common`, the four Linux ABIs, Windows ARM64 and `macos`. The macOS archive contains both architectures. To retry macOS while Linux builds are still running, start another Build with only `macos` selected. Clear the default Linux x86-64 glibc selection first.
+
+Each component is uploaded and verified independently. On `main`, each verified archive updates its own Nightly asset and preserves the others. On Linux, run `bash scripts/verify.sh out/dist <archive-filename>` to check one archive, or omit the filename to check all seven.
+
+Run Release on `main` with the build revision to copy all seven Nightly archives to a versioned release. Release requires the complete set for the selected AOSP version. Studio pins the tag and archive digests after publication.

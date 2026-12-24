@@ -1,0 +1,149 @@
+name: Build Layoutlib component
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.target == 'macos' && 'xcode-27' || 'ubuntu-26.04' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TARGET: ${{ inputs.target }}
+      PYTHONPATH: build-common/python
+      PYTHONDONTWRITEBYTECODE: '1'
+    outputs:
+      archive: ${{ steps.prepare.outputs.archive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - uses: ./build-common/actions/setup-oras
+        if: inputs.target != 'macos'
+
+      - name: Prepare macOS build tools
+        if: inputs.target == 'macos'
+        run: brew install coreutils gnu-tar zstd
+
+      - name: Prepare the locked build JDK and component
+        id: prepare
+        run: |
+          PYTHON=python bash scripts/fetch-jdk.sh
+          case "$TARGET" in
+            x86_64-linux-gnu) component=native ;;
+            aarch64-windows) component=windows-arm64 ;;
+            *) component=$TARGET ;;
+          esac
+          echo "COMPONENT=$component" >> "$GITHUB_ENV"
+          echo "archive=aosstudio-layoutlib-$(cat locks/version)-$TARGET.tar.zst" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the locked AOSP source and public inputs
+        if: inputs.target != 'macos'
+        run: |
+          bash scripts/prepare-layoutlib-source.sh "$COMPONENT" out/layoutlib/source
+          if [[ "$COMPONENT" == common ]]; then
+            python scripts/prepare-layoutlib-java.py out/layoutlib/source out/layoutlib/inputs
+          fi
+          df -h out
+
+      - name: Configure swap for the Java build
+        if: inputs.target == 'common'
+        run: bash ci/configure-swap.sh 24 4
+
+      - name: Compile without network access
+        if: inputs.target != 'macos'
+        env:
+          ARCHIVE: ${{ steps.prepare.outputs.archive }}
+        shell: bash
+        run: |
+          bash ci/run-debian.sh bash -ec '
+            bash scripts/build-layoutlib.sh "$1" out/layoutlib/source out/layoutlib/build out/jdk
+            bash scripts/package.sh "$1" out/layoutlib/build "out/layoutlib/$2"
+          ' bash "$COMPONENT" "$ARCHIVE"
+
+      - name: Build universal Darwin Layoutlib and split the two architectures
+        if: inputs.target == 'macos'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+          ARCHIVE: ${{ steps.prepare.outputs.archive }}
+        shell: bash
+        run: |
+          mkdir -p out/layoutlib out/layoutlib-volume out/layoutlib-macos
+          volume="$PWD/out/layoutlib-volume"
+          hdiutil create -size 32g -fs 'Case-sensitive APFS' -type SPARSEBUNDLE \
+            -volname StudioLayoutlib out/layoutlib.sparsebundle
+          hdiutil attach -nobrowse -mountpoint "$volume" out/layoutlib.sparsebundle
+          trap 'hdiutil detach "$volume"' EXIT
+          PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          export PATH
+          PYTHON=python bash scripts/prepare-layoutlib-source.sh macos "$volume/source" 2>&1 |
+            tee out/layoutlib-macos/prepare.log
+          BUILD_JOBS=$(sysctl -n hw.logicalcpu) bash scripts/build-macos-layoutlib.sh \
+            "$volume/source" "$PWD/out/jdk/Contents/Home" "$PWD/out/layoutlib-macos" 2>&1 |
+            tee out/layoutlib-macos/build.log
+          bash scripts/package.sh macos out/layoutlib-macos "out/layoutlib/$ARCHIVE"
+
+      - name: Upload the Layoutlib component
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: out/layoutlib/${{ steps.prepare.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload the Layoutlib build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layoutlib-${{ env.COMPONENT }}-logs
+          path: |
+            out/layoutlib/build/error.log
+            out/layoutlib/build/soong.log
+            out/layoutlib/build/${{ env.COMPONENT }}-build.log
+            out/layoutlib-macos/*.log
+          overwrite: true
+
+  verify:
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+      queue: max
+    env:
+      ARCHIVE: ${{ needs.build.outputs.archive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+
+      - name: Check the runtime and notices
+        run: bash scripts/verify.sh . "$ARCHIVE"
+
+      - name: Publish Nightly
+        if: github.ref == 'refs/heads/main'
+        uses: ./build-common/actions/publish-nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          assets: ${{ env.ARCHIVE }}

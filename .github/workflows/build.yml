@@ -2,176 +2,70 @@ name: Build
 
 on:
   workflow_dispatch:
+    inputs:
+      all:
+        description: Build all components
+        type: boolean
+        default: false
+      common:
+        description: Shared Java and framework resources
+        type: boolean
+        default: false
+      x86_64-linux-gnu:
+        description: Linux x86-64 with glibc
+        type: boolean
+        default: true
+      x86_64-linux-musl:
+        description: Linux x86-64 with musl
+        type: boolean
+        default: false
+      aarch64-linux-gnu:
+        description: Linux ARM64 with glibc
+        type: boolean
+        default: false
+      aarch64-linux-musl:
+        description: Linux ARM64 with musl
+        type: boolean
+        default: false
+      aarch64-windows:
+        description: Windows ARM64 (cross-compiled)
+        type: boolean
+        default: false
+      macos:
+        description: macOS ARM64 and Intel (universal build)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  linux:
+  plan:
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      packages: write
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+    steps:
+      - name: Select components
+        id: select
+        env:
+          DISPATCH_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          targets=$(jq -c '
+            .all as $all | del(.all) | to_entries
+            | map(select($all or .value) | .key)
+            | if length == 0 then error("Select at least one Layoutlib component") else . end
+          ' <<< "$DISPATCH_INPUTS")
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  component:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        component: [common, native, x86_64-linux-musl, aarch64-linux-gnu, aarch64-linux-musl, windows-arm64]
-    env:
-      COMPONENT: ${{ matrix.component }}
-      PYTHONPATH: build-common/python
-      PYTHONDONTWRITEBYTECODE: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: true
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.14'
-
-      - uses: ./build-common/actions/setup-oras
-
-      - name: Prepare the locked build JDK
-        run: |
-          PYTHON=python bash scripts/fetch-jdk.sh
-          case "$COMPONENT" in
-            native) host=x86_64-linux-gnu ;;
-            windows-arm64) host=aarch64-windows ;;
-            *) host=$COMPONENT ;;
-          esac
-          echo "ARCHIVE=aosstudio-layoutlib-$(cat locks/version)-$host.tar.zst" >> "$GITHUB_ENV"
-
-      - name: Prepare the locked AOSP source and public inputs
-        run: |
-          bash scripts/prepare-layoutlib-source.sh "$COMPONENT" out/layoutlib/source
-          if [[ "$COMPONENT" == common ]]; then
-            python scripts/prepare-layoutlib-java.py out/layoutlib/source out/layoutlib/inputs
-          fi
-          df -h out
-
-      - name: Configure swap for the Java build
-        if: matrix.component == 'common'
-        run: bash ci/configure-swap.sh 24 4
-
-      - name: Compile without network access
-        shell: bash
-        run: |
-          bash ci/run-debian.sh bash -ec '
-            bash scripts/build-layoutlib.sh "$1" out/layoutlib/source out/layoutlib/build out/jdk
-            bash scripts/package.sh "$1" out/layoutlib/build "out/layoutlib/$2"
-          ' bash "$COMPONENT" "$ARCHIVE"
-
-      - name: Upload the Layoutlib component
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: out/layoutlib/${{ env.ARCHIVE }}
-          archive: false
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Upload the Layoutlib build logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: layoutlib-${{ matrix.component }}-logs
-          path: |
-            out/layoutlib/build/error.log
-            out/layoutlib/build/soong.log
-            out/layoutlib/build/${{ matrix.component }}-build.log
-          overwrite: true
-
-  macos:
-    runs-on: xcode-27
-    permissions:
-      contents: read
-      packages: write
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      PYTHONPATH: build-common/python
-      PYTHONDONTWRITEBYTECODE: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: true
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.14'
-
-      - name: Prepare the Layoutlib build tools and JDK
-        run: |
-          brew install coreutils gnu-tar zstd
-          PYTHON=python bash scripts/fetch-jdk.sh
-          echo "ARCHIVE=aosstudio-layoutlib-$(cat locks/version)-macos.tar.zst" >> "$GITHUB_ENV"
-
-      - name: Build universal Darwin Layoutlib and split the two architectures
-        shell: bash
-        run: |
-          mkdir -p out/layoutlib-volume out/layoutlib-macos
-          volume="$PWD/out/layoutlib-volume"
-          hdiutil create -size 32g -fs 'Case-sensitive APFS' -type SPARSEBUNDLE \
-            -volname StudioLayoutlib out/layoutlib.sparsebundle
-          hdiutil attach -nobrowse -mountpoint "$volume" out/layoutlib.sparsebundle
-          trap 'hdiutil detach "$volume"' EXIT
-          PATH="$(brew --prefix coreutils)/libexec/gnubin:$PATH"
-          export PATH
-          PYTHON=python bash scripts/prepare-layoutlib-source.sh macos "$volume/source" 2>&1 |
-            tee out/layoutlib-macos/prepare.log
-          BUILD_JOBS=$(sysctl -n hw.logicalcpu) bash scripts/build-macos-layoutlib.sh \
-            "$volume/source" "$PWD/out/jdk/Contents/Home" "$PWD/out/layoutlib-macos" 2>&1 |
-            tee out/layoutlib-macos/build.log
-          bash scripts/package.sh macos out/layoutlib-macos "out/$ARCHIVE"
-
-      - name: Upload both macOS Layoutlib runtimes
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          path: out/${{ env.ARCHIVE }}
-          overwrite: true
-          archive: false
-          if-no-files-found: error
-
-      - name: Upload macOS Layoutlib build logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: layoutlib-macos-logs
-          path: out/layoutlib-macos/*.log
-          overwrite: true
-
-  verify:
-    needs: [linux, macos]
-    runs-on: ubuntu-26.04
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
     permissions:
       contents: write
-    concurrency:
-      group: nightly-release
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: true
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: 'aosstudio-layoutlib-*.tar.zst'
-          merge-multiple: true
-
-      - name: Check all runtimes and notices
-        id: assets
-        run: |
-          bash scripts/verify.sh .
-          {
-            echo 'files<<EOF'
-            bash scripts/assets.sh
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Publish Nightly
-        if: github.ref == 'refs/heads/main'
-        uses: ./build-common/actions/publish-nightly
-        env:
-          GH_TOKEN: ${{ github.token }}
-        with:
-          assets: ${{ steps.assets.outputs.files }}
+      packages: write
+    uses: ./.github/workflows/component.yml
+    with:
+      target: ${{ matrix.target }}

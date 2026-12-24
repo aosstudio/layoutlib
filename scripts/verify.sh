@@ -4,7 +4,14 @@ export LC_ALL=C
 dist=${1:?Supply the directory containing the release archives}
 work=$(mktemp -d "$dist/.verify.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-bash scripts/assets.sh > "$work/files"
+bash scripts/assets.sh > "$work/all"
+if (( $# == 2 )); then
+    grep -Fx -- "$2" "$work/all" > "$work/files"
+elif (( $# == 1 )); then
+    mv "$work/all" "$work/files"
+else
+    exit 2
+fi
 while read -r file; do
     echo "Checking $file"
     dir="$work/$file"
